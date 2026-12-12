@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -155,9 +155,11 @@ impl MopidyClient {
         let base_url = format!("http://{}:{}", host, port);
         let rpc_url = format!("{}/mopidy/rpc", base_url);
 
-        // Create cache directory for album art
+        // Create the cache directory initially. It is also checked before
+        // every artwork download because the operating system may clean an
+        // otherwise idle /tmp directory while Orpheus keeps running.
         let cache_path = PathBuf::from(art_cache_dir);
-        std::fs::create_dir_all(&cache_path).ok();
+        ensure_art_cache_dir(&cache_path);
 
         // Requests run on the dedicated Mopidy worker, so a slightly generous
         // timeout does not block rendering or buttons. It avoids false offline
@@ -586,6 +588,12 @@ impl MopidyClient {
     /// Returns None if the art can't be fetched.
     /// Cache lives in /tmp (tmpfs) to avoid SD card write wear.
     pub fn fetch_album_art(&self, art_uri: &str) -> Option<PathBuf> {
+        // Orpheus can stay up for longer than the host's /tmp retention
+        // period. Recreate the cache if tmpfiles removed it since startup.
+        if !ensure_art_cache_dir(&self.art_cache_dir) {
+            return None;
+        }
+
         // Create a filename from the URI hash
         let hash = simple_hash(art_uri);
         let cache_file = self.art_cache_dir.join(format!("{}.jpg", hash));
@@ -609,8 +617,12 @@ impl MopidyClient {
                 if resp.into_reader().read_to_end(&mut bytes).is_ok() {
                     // Evict oldest files if cache is too large
                     self.evict_cache();
-                    if std::fs::write(&cache_file, &bytes).is_ok() {
-                        return Some(cache_file);
+                    match std::fs::write(&cache_file, &bytes) {
+                        Ok(()) => return Some(cache_file),
+                        Err(error) => eprintln!(
+                            "Failed to cache album art at '{}': {error}",
+                            cache_file.display()
+                        ),
                     }
                 }
                 None
@@ -859,6 +871,19 @@ impl MopidyClient {
 
         eprintln!("Failed to play playlist '{}' ({})", display_name, uri);
         false
+    }
+}
+
+fn ensure_art_cache_dir(path: &Path) -> bool {
+    match std::fs::create_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "Failed to create album art cache '{}': {error}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
@@ -1245,6 +1270,25 @@ use std::io::Read;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_art_cache_is_recreated_after_tmp_cleanup() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("orpheus-art-cache-{}-{unique}", std::process::id()));
+        let cache = root.join("albums");
+
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(ensure_art_cache_dir(&cache));
+        assert!(cache.is_dir());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn first_tracklist_id_is_selected_for_explicit_playback() {
