@@ -1808,7 +1808,7 @@ fn collect_public_status(server: &WebServerState) -> PublicStatusSummary {
         healthy: playback.online,
         state,
         source: playback.source.clone(),
-        track: has_track.then(|| PublicStatusTrack {
+        track: has_track.then_some(PublicStatusTrack {
             title: playback.title,
             artist: playback.artist,
             album: playback.album,
