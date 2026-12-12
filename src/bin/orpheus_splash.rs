@@ -4,13 +4,24 @@
 //! the panel, draws one frame, holds it briefly, and then drops every SPI/GPIO
 //! handle before the main application starts.
 
+#[cfg(any(feature = "hardware", test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(any(feature = "hardware", test))]
+use std::time::Instant;
 
 const WIDTH: usize = 428;
 const HEIGHT: usize = 142;
 const DEFAULT_DURATION_MS: u64 = 3_000;
 const MAX_DURATION_MS: u64 = 15_000;
+const DEFAULT_HARDWARE_WAIT_MS: u64 = 10_000;
+const MAX_HARDWARE_WAIT_MS: u64 = 60_000;
+#[cfg(any(feature = "hardware", test))]
+const HARDWARE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(feature = "hardware")]
+const DISPLAY_HARDWARE_PATHS: [&str; 3] =
+    ["/dev/spidev0.0", "/dev/gpiomem0", "/sys/class/pwm/pwmchip0"];
 
 #[cfg(feature = "hardware")]
 #[path = "../display.rs"]
@@ -19,6 +30,7 @@ mod display;
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     duration_ms: u64,
+    hardware_wait_ms: u64,
     preview: Option<PathBuf>,
 }
 
@@ -26,6 +38,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             duration_ms: DEFAULT_DURATION_MS,
+            hardware_wait_ms: DEFAULT_HARDWARE_WAIT_MS,
             preview: None,
         }
     }
@@ -46,6 +59,12 @@ impl Options {
                         .ok_or_else(|| "--duration-ms needs a value".to_string())?;
                     options.duration_ms = parse_duration(&value)?;
                 }
+                "--hardware-wait-ms" => {
+                    let value = arguments
+                        .next()
+                        .ok_or_else(|| "--hardware-wait-ms needs a value".to_string())?;
+                    options.hardware_wait_ms = parse_hardware_wait(&value)?;
+                }
                 "--preview" => {
                     let value = arguments
                         .next()
@@ -56,6 +75,8 @@ impl Options {
                 _ => {
                     if let Some(value) = argument.strip_prefix("--duration-ms=") {
                         options.duration_ms = parse_duration(value)?;
+                    } else if let Some(value) = argument.strip_prefix("--hardware-wait-ms=") {
+                        options.hardware_wait_ms = parse_hardware_wait(value)?;
                     } else if let Some(value) = argument.strip_prefix("--preview=") {
                         if value.is_empty() {
                             return Err("--preview needs a PNG path".to_string());
@@ -71,6 +92,16 @@ impl Options {
     }
 }
 
+fn parse_hardware_wait(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|duration| *duration <= MAX_HARDWARE_WAIT_MS)
+        .ok_or_else(|| {
+            format!("hardware wait must be between 0 and {MAX_HARDWARE_WAIT_MS} milliseconds")
+        })
+}
+
 fn parse_duration(value: &str) -> Result<u64, String> {
     value
         .parse::<u64>()
@@ -80,7 +111,30 @@ fn parse_duration(value: &str) -> Result<u64, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage: orpheus-splash [--duration-ms 3000] [--preview splash.png]"
+    "Usage: orpheus-splash [--duration-ms 3000] [--hardware-wait-ms 10000] [--preview splash.png]"
+}
+
+#[cfg(any(feature = "hardware", test))]
+fn wait_for_paths(paths: &[&Path], timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if paths.iter().all(|path| path.exists()) {
+            return true;
+        }
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(HARDWARE_RETRY_INTERVAL));
+    }
+}
+
+#[cfg(feature = "hardware")]
+fn wait_for_display_hardware(timeout: Duration) -> bool {
+    let paths = DISPLAY_HARDWARE_PATHS.map(Path::new);
+    wait_for_paths(&paths, timeout)
 }
 
 fn main() {
@@ -103,6 +157,15 @@ fn main() {
 
     #[cfg(feature = "hardware")]
     {
+        let hardware_wait = Duration::from_millis(options.hardware_wait_ms);
+        if !wait_for_display_hardware(hardware_wait) {
+            eprintln!(
+                "Orpheus splash hardware was not ready after {} ms (waiting for {})",
+                options.hardware_wait_ms,
+                DISPLAY_HARDWARE_PATHS.join(", ")
+            );
+            std::process::exit(1);
+        }
         let mut panel = display::HardwareDisplay::new().unwrap_or_else(|error| {
             eprintln!("Orpheus splash could not initialize the display: {error}");
             std::process::exit(1);
@@ -386,10 +449,27 @@ mod tests {
             Options::parse(["--duration-ms=2750".to_string()]).unwrap(),
             Options {
                 duration_ms: 2_750,
+                hardware_wait_ms: DEFAULT_HARDWARE_WAIT_MS,
                 preview: None,
             }
         );
         assert!(Options::parse(["--duration-ms=15001".to_string()]).is_err());
+        assert_eq!(
+            Options::parse(["--hardware-wait-ms=4500".to_string()])
+                .unwrap()
+                .hardware_wait_ms,
+            4_500
+        );
+        assert!(Options::parse(["--hardware-wait-ms=60001".to_string()]).is_err());
         assert!(Options::parse(["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn hardware_wait_checks_once_even_with_no_delay() {
+        let existing = std::env::temp_dir();
+        let missing = existing.join(format!("orpheus-splash-missing-{}", std::process::id()));
+
+        assert!(wait_for_paths(&[existing.as_path()], Duration::ZERO));
+        assert!(!wait_for_paths(&[missing.as_path()], Duration::ZERO));
     }
 }
