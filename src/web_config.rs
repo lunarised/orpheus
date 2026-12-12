@@ -2652,6 +2652,7 @@ fn settings_from_form(
     settings.screensaver_style = match required(form, "screensaver_style")? {
         "albums" => ScreensaverStyle::Albums,
         "clock" => ScreensaverStyle::Clock,
+        "pipes" => ScreensaverStyle::Pipes,
         _ => return Err("invalid screensaver style".to_string()),
     };
     settings.now_playing_style = match required(form, "now_playing_style")? {
@@ -3040,20 +3041,12 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn format_unix_time(seconds: u64) -> String {
-    let timestamp = seconds as libc::time_t;
-    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-    let result = unsafe { libc::localtime_r(&timestamp, local.as_mut_ptr()) };
-    if result.is_null() {
+    let Some(local) = crate::local_time::LocalDateTime::from_unix(seconds) else {
         return seconds.to_string();
-    }
-    let local = unsafe { local.assume_init() };
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.tm_year + 1900,
-        local.tm_mon + 1,
-        local.tm_mday,
-        local.tm_hour,
-        local.tm_min
+        local.year, local.month, local.day, local.hour, local.minute
     )
 }
 
@@ -3181,8 +3174,13 @@ fn render_settings_page(
             match settings.screensaver_style {
                 ScreensaverStyle::Albums => "albums",
                 ScreensaverStyle::Clock => "clock",
+                ScreensaverStyle::Pipes => "pipes",
             },
-            &[("albums", "Album carousel"), ("clock", "Clock + weather")]
+            &[
+                ("albums", "Album carousel"),
+                ("clock", "Clock + weather"),
+                ("pipes", "Classic 3D pipes"),
+            ]
         ),
         number_field(
             "Screensaver brightness (%)",
@@ -4136,6 +4134,15 @@ mod tests {
         );
         assert!(settings.guest_mode_enabled);
         assert_eq!(settings.guest_queue_cooldown_seconds, 120);
+
+        let mut pipes = form.clone();
+        pipes.insert("screensaver_style".to_string(), "pipes".to_string());
+        assert_eq!(
+            settings_from_form(Settings::default(), &pipes)
+                .unwrap()
+                .screensaver_style,
+            ScreensaverStyle::Pipes
+        );
 
         let mut track_info = form.clone();
         track_info.insert("now_playing_style".to_string(), "track_info".to_string());
@@ -5846,6 +5853,7 @@ mod tests {
         let html = render_settings_page(&Settings::default(), &config, "token", None);
 
         assert!(html.contains("value=\"Rock &amp; Roll\""));
+        assert!(html.contains("<option value=\"pipes\">Classic 3D pipes</option>"));
         assert!(!html.contains("data-playlist-play"));
         assert!(!html.contains("id=\"playback-form\""));
         assert_eq!(html.matches("<form").count(), 4);

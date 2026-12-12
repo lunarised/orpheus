@@ -4,8 +4,10 @@ mod config;
 #[cfg(feature = "hardware")]
 mod display;
 mod history;
+mod local_time;
 mod mopidy;
 mod news;
+mod pipes;
 mod playlists;
 mod renderer;
 mod sleep_timer;
